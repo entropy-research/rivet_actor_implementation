@@ -55,19 +55,32 @@ app.get("/sessions", async (c) => {
 /**
  * Create a new session
  * POST /sessions
+ * 
+ * Body:
+ * - author: string (required)
+ * - agent?: "claude" | "codex" | "opencode" | "amp" | "mock" (default: "claude")
+ * - workspace?: WorkspaceSetup (optional)
+ *   - { type: "git", repo: string, branch?: string, installationId?: number }
+ *   - { type: "files", files: { path: string, content: string }[] }
+ *   - { type: "tar", tarUrl: string }
+ *   - { type: "empty" }
  */
 app.post("/sessions", async (c) => {
   const body = await c.req.json();
-  const { repo, author, agent } = body;
+  const { author, agent, workspace } = body;
+
+  if (!author) {
+    return c.json({ error: "author is required" }, 400);
+  }
 
   const id = `session-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
 
   try {
     const sessionActor = client.session.getOrCreate([id], {
       createWithInput: { 
-        repo: repo || "https://github.com/test/test-repo", 
-        author: author || "test-user", 
-        agent: agent || "claude" 
+        author,
+        agent: agent || "claude",
+        workspace: workspace || undefined,
       },
     });
 

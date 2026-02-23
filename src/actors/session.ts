@@ -2,35 +2,44 @@
  * Session Actor
  * 
  * Core actor that wraps a coding agent session running in a Daytona sandbox.
+ * Uses RivetSessionPersistDriver for automatic event persistence and session restoration.
  * 
  * Responsibilities:
  * - Create and manage Daytona sandbox
  * - Connect to sandbox-agent server in the sandbox
- * - Create agent sessions and handle prompts
- * - Capture and store agent events (trace)
+ * - Create/restore agent sessions with automatic persistence
+ * - Capture and store agent events (trace) via RivetSessionPersistDriver
  * - Broadcast real-time updates to connected clients
  */
 
 import { actor } from "rivetkit";
+import { SandboxAgent, type Session } from "sandbox-agent";
+import { RivetSessionPersistDriver, type RivetPersistState } from "@sandbox-agent/persist-rivet";
 import { daytona, type DaytonaSandbox } from "../sandbox/daytona.js";
-import { connectToSandboxAgent, type SandboxAgentClient, type AgentSession, type AgentType } from "../sandbox/agent.js";
-import type { AgentEvent, SessionStatus } from "../types.js";
+import type { SessionStatus } from "../types.js";
 
-// Session state
-interface SessionState {
+export type AgentType = "claude" | "codex" | "opencode" | "amp" | "mock";
+
+// Workspace setup types - how to initialize the sandbox workspace
+export type WorkspaceSetup =
+  | { type: "git"; repo: string; branch?: string; installationId?: number }
+  | { type: "files"; files: { path: string; content: string }[] }
+  | { type: "tar"; tarUrl: string }
+  | { type: "empty" };
+
+// Session state - extends RivetPersistState for automatic event persistence
+// RivetPersistState adds _sandboxAgentPersist: { sessions, events }
+interface SessionState extends RivetPersistState {
   // Configuration
-  repo: string;
   author: string;
   agent: AgentType;
+  workspace: WorkspaceSetup | null;
   
   // Runtime state
   status: SessionStatus;
   sandboxId: string | null;
   sandboxAgentUrl: string | null;
-  agentSessionId: string | null;
-  
-  // Event trace
-  events: AgentEvent[];
+  workingDirectory: string;
   
   // Error info
   error: string | null;
@@ -43,41 +52,211 @@ interface SessionState {
 
 // Session input for creation
 interface SessionInput {
-  repo: string;
   author: string;
   agent?: AgentType;
+  workspace?: WorkspaceSetup;
 }
 
 // Ephemeral variables (not persisted)
 interface SessionVars {
   daytonaSandbox: DaytonaSandbox | null;
-  sandboxAgentClient: SandboxAgentClient | null;
-  agentSession: AgentSession | null;
+  sdk: SandboxAgent | null;
+  session: Session | null;
+  persist: RivetSessionPersistDriver | null;
   eventUnsubscribe: (() => void) | null;
+}
+
+/**
+ * Helper to reconnect to sandbox and restore session after actor wake
+ * This is called lazily when an action needs the session
+ */
+async function ensureConnected(c: any): Promise<void> {
+  // Already connected
+  if (c.vars.session && c.vars.sdk) {
+    return;
+  }
+
+  // Can only reconnect if we have a sandbox URL and status is running
+  if (c.state.status !== "running" || !c.state.sandboxAgentUrl) {
+    return;
+  }
+
+  console.log(`Reconnecting to sandbox after wake: ${c.state.sandboxAgentUrl}`);
+
+  try {
+    // Check if sandbox is still healthy
+    await daytona.waitForHealth(c.state.sandboxAgentUrl, 5000); // 5s timeout for reconnect
+
+    // Create persist driver
+    const persist = new RivetSessionPersistDriver(
+      { state: c.state as unknown as Record<string, unknown> }
+    );
+    c.vars.persist = persist;
+
+    // Reconnect to sandbox-agent
+    const sdk = await SandboxAgent.connect({
+      baseUrl: c.state.sandboxAgentUrl,
+      persist,
+    });
+    c.vars.sdk = sdk;
+
+    // Resume existing session (or create new if sandbox session was lost)
+    const session = await sdk.resumeOrCreateSession({
+      id: "default",
+      agent: c.state.agent,
+      sessionInit: {
+        cwd: c.state.workingDirectory,
+        mcpServers: [],
+      },
+    });
+    c.vars.session = session;
+
+    // Re-subscribe to events
+    c.vars.eventUnsubscribe = session.onEvent((event: any) => {
+      c.broadcast("agentEvent", {
+        type: event.payload?.type || "unknown",
+        content: event.payload?.content,
+        timestamp: Date.now(),
+        tool: event.payload?.tool,
+        toolInput: event.payload?.toolInput,
+        toolOutput: event.payload?.toolOutput,
+      });
+    });
+
+    console.log(`Successfully reconnected to session: ${session.id}`);
+  } catch (error) {
+    console.error(`Failed to reconnect to sandbox: ${error}`);
+    // Mark session as error if sandbox is unreachable
+    c.state.status = "error";
+    c.state.error = `Sandbox unreachable after wake: ${error}`;
+    c.state.completedAt = Date.now();
+    c.broadcast("statusChanged", { status: "error", error: c.state.error });
+    throw new Error(`Failed to reconnect: ${error}`);
+  }
+}
+
+/**
+ * Set up the workspace in the sandbox based on configuration
+ */
+async function setupWorkspace(sandbox: DaytonaSandbox, workspace: WorkspaceSetup): Promise<void> {
+  const instance = sandbox.sandbox; // The actual Daytona sandbox instance
+  
+  switch (workspace.type) {
+    case "git": {
+      console.log(`Cloning git repo: ${workspace.repo}`);
+      
+      // Build clone URL
+      const repoUrl = workspace.repo.startsWith("http") 
+        ? workspace.repo 
+        : `https://github.com/${workspace.repo}.git`;
+      
+      // Clone the repository
+      // If installationId is provided, we'd need to get a token from GitHub integration
+      // For now, support public repos and repos with token passed directly
+      if (workspace.installationId) {
+        // TODO: Get token from GitHub integration actor
+        // const github = c.client().github.get([String(workspace.installationId)]);
+        // const { token } = await github.getAccessToken();
+        console.log(`Note: installationId provided but GitHub integration not yet implemented. Attempting public clone.`);
+      }
+      
+      await instance.git.clone(
+        repoUrl,
+        "/workspace",
+        workspace.branch,
+        undefined, // commitId
+        undefined, // username - would be "x-access-token" for GitHub
+        undefined  // password - would be the token
+      );
+      
+      console.log(`Successfully cloned ${workspace.repo} to /workspace`);
+      break;
+    }
+    
+    case "files": {
+      console.log(`Uploading ${workspace.files.length} files to sandbox`);
+      
+      // Upload each file
+      for (const file of workspace.files) {
+        const buffer = Buffer.from(file.content, "utf-8");
+        await instance.fs.uploadFile(buffer, file.path);
+      }
+      
+      console.log(`Successfully uploaded ${workspace.files.length} files`);
+      break;
+    }
+    
+    case "tar": {
+      console.log(`Downloading and extracting tar from: ${workspace.tarUrl}`);
+      
+      // Download the tar file
+      const response = await fetch(workspace.tarUrl);
+      if (!response.ok) {
+        throw new Error(`Failed to download tar: ${response.statusText}`);
+      }
+      
+      const tarBuffer = Buffer.from(await response.arrayBuffer());
+      
+      // Upload and extract - Daytona doesn't have direct tar support,
+      // so we upload the tar and extract via command
+      await instance.fs.uploadFile(tarBuffer, "/tmp/workspace.tar");
+      await instance.process.executeCommand(
+        "mkdir -p /workspace && tar -xf /tmp/workspace.tar -C /workspace",
+        "/tmp"
+      );
+      
+      console.log(`Successfully extracted tar to /workspace`);
+      break;
+    }
+    
+    case "empty": {
+      console.log("Empty workspace - no setup needed");
+      break;
+    }
+    
+    default: {
+      const _exhaustive: never = workspace;
+      throw new Error(`Unknown workspace type: ${(_exhaustive as any).type}`);
+    }
+  }
 }
 
 export const session = actor({
   // Dynamic state creation from input
-  createState: (_c, input: SessionInput): SessionState => ({
-    repo: input.repo,
-    author: input.author,
-    agent: input.agent || "claude",
-    status: "pending",
-    sandboxId: null,
-    sandboxAgentUrl: null,
-    agentSessionId: null,
-    events: [],
-    error: null,
-    createdAt: Date.now(),
-    startedAt: null,
-    completedAt: null,
-  }),
+  createState: (_c, input: SessionInput): SessionState => {
+    // Determine working directory based on workspace type
+    let workingDirectory = "/home/daytona";
+    if (input.workspace?.type === "git") {
+      // Git repos are cloned to /workspace
+      workingDirectory = "/workspace";
+    }
+    
+    return {
+      author: input.author,
+      agent: input.agent || "claude",
+      workspace: input.workspace || null,
+      status: "pending",
+      sandboxId: null,
+      sandboxAgentUrl: null,
+      workingDirectory,
+      error: null,
+      createdAt: Date.now(),
+      startedAt: null,
+      completedAt: null,
+      // RivetPersistState field - initialized empty, driver will populate
+      _sandboxAgentPersist: {
+        sessions: {},
+        events: {},
+      },
+    };
+  },
 
   // Ephemeral variables
   vars: {
     daytonaSandbox: null,
-    sandboxAgentClient: null,
-    agentSession: null,
+    sdk: null,
+    session: null,
+    persist: null,
     eventUnsubscribe: null,
   } as SessionVars,
 
@@ -94,27 +273,52 @@ export const session = actor({
     }
   },
 
+  onSleep: async (c) => {
+    console.log(`Session sleeping: ${c.key.join("/")}`);
+    // Cleanup subscriptions before sleep
+    if (c.vars.eventUnsubscribe) {
+      c.vars.eventUnsubscribe();
+      c.vars.eventUnsubscribe = null;
+    }
+    // Dispose SDK
+    if (c.vars.sdk) {
+      await c.vars.sdk.dispose();
+      c.vars.sdk = null;
+    }
+    // Clear session reference (will be restored on wake via ensureConnected)
+    c.vars.session = null;
+    c.vars.persist = null;
+  },
+
   // Actions
   actions: {
     /**
      * Get current session status
      */
-    getStatus: (c) => ({
-      status: c.state.status,
-      repo: c.state.repo,
-      author: c.state.author,
-      agent: c.state.agent,
-      sandboxId: c.state.sandboxId,
-      agentSessionId: c.state.agentSessionId,
-      eventCount: c.state.events.length,
-      error: c.state.error,
-      createdAt: c.state.createdAt,
-      startedAt: c.state.startedAt,
-      completedAt: c.state.completedAt,
-    }),
+    getStatus: (c) => {
+      // Get event count from persisted state
+      const persistData = c.state._sandboxAgentPersist;
+      const allEvents = Object.values(persistData?.events || {}).flat();
+      const eventCount = allEvents.length;
+      
+      return {
+        status: c.state.status,
+        workspace: c.state.workspace,
+        author: c.state.author,
+        agent: c.state.agent,
+        sandboxId: c.state.sandboxId,
+        workingDirectory: c.state.workingDirectory,
+        agentSessionId: c.vars.session?.id || null,
+        eventCount,
+        error: c.state.error,
+        createdAt: c.state.createdAt,
+        startedAt: c.state.startedAt,
+        completedAt: c.state.completedAt,
+      };
+    },
 
     /**
-     * Start the session - creates sandbox and agent session
+     * Start the session - creates sandbox, sets up workspace, and starts agent session
      */
     start: async (c) => {
       if (c.state.status !== "pending") {
@@ -135,59 +339,64 @@ export const session = actor({
         c.state.sandboxId = sandbox.id;
         c.state.sandboxAgentUrl = sandbox.sandboxAgentUrl;
 
+        // Set up workspace based on configuration
+        if (c.state.workspace) {
+          console.log(`Setting up workspace: ${c.state.workspace.type}`);
+          await setupWorkspace(sandbox, c.state.workspace);
+        }
+
         // Wait for sandbox-agent to be healthy
         console.log("Waiting for sandbox-agent to be healthy...");
         await daytona.waitForHealth(sandbox.sandboxAgentUrl);
 
-        // Connect to sandbox-agent server
-        console.log("Connecting to sandbox-agent...");
-        const client = await connectToSandboxAgent(sandbox.sandboxAgentUrl);
-        c.vars.sandboxAgentClient = client;
+        // Create persist driver for automatic event persistence
+        console.log("Creating RivetSessionPersistDriver...");
+        const persist = new RivetSessionPersistDriver(
+          { state: c.state as unknown as Record<string, unknown> }
+        );
+        c.vars.persist = persist;
 
-        // Create agent session
-        console.log("Creating agent session...");
-        const agentSession = await client.createSession({
-          agent: c.state.agent,
-          cwd: "/home/daytona",
+        // Connect to sandbox-agent server with persistence
+        console.log("Connecting to sandbox-agent with persistence...");
+        const sdk = await SandboxAgent.connect({
+          baseUrl: sandbox.sandboxAgentUrl,
+          persist,
         });
+        c.vars.sdk = sdk;
 
-        c.vars.agentSession = agentSession;
-        c.state.agentSessionId = agentSession.id;
+        // Create or resume agent session (persistence handles restoration)
+        console.log("Creating/resuming agent session...");
+        const session = await sdk.resumeOrCreateSession({
+          id: "default",
+          agent: c.state.agent,
+          sessionInit: {
+            cwd: c.state.workingDirectory,
+            mcpServers: [],
+          },
+        });
+        c.vars.session = session;
 
-        // Subscribe to events
-        c.vars.eventUnsubscribe = agentSession.onEvent((event) => {
-          // Store event in trace
-          const agentEvent: AgentEvent = {
+        // Subscribe to events for real-time broadcasting
+        c.vars.eventUnsubscribe = session.onEvent((event) => {
+          // Events are automatically persisted by RivetSessionPersistDriver
+          // Just broadcast to connected clients
+          c.broadcast("agentEvent", {
             type: (event as any).payload?.type || "unknown",
             content: (event as any).payload?.content,
             timestamp: Date.now(),
             tool: (event as any).payload?.tool,
             toolInput: (event as any).payload?.toolInput,
             toolOutput: (event as any).payload?.toolOutput,
-          };
-          c.state.events.push(agentEvent);
-
-          // Broadcast to connected clients
-          c.broadcast("agentEvent", agentEvent);
-
-          // Check for completion
-          if ((event as any).payload?.type === "complete") {
-            c.state.status = "complete";
-            c.state.completedAt = Date.now();
-            c.broadcast("statusChanged", { status: "complete" });
-          } else if ((event as any).payload?.type === "error") {
-            c.state.status = "error";
-            c.state.completedAt = Date.now();
-            c.broadcast("statusChanged", { status: "error" });
-          }
+          });
         });
 
-        console.log(`Session started successfully: sandbox=${sandbox.id}, agentSession=${agentSession.id}`);
+        console.log(`Session started successfully: sandbox=${sandbox.id}, session=${session.id}`);
 
         return {
           sandboxId: sandbox.id,
-          agentSessionId: agentSession.id,
+          agentSessionId: session.id,
           status: "running",
+          workingDirectory: c.state.workingDirectory,
         };
       } catch (error) {
         c.state.status = "error";
@@ -206,40 +415,54 @@ export const session = actor({
         throw new Error(`Cannot send prompt in ${c.state.status} state`);
       }
 
-      if (!c.vars.agentSession) {
-        throw new Error("Agent session not initialized");
-      }
+      // Ensure we're connected (handles reconnection after actor wake)
+      await ensureConnected(c);
 
-      // Add user message to trace
-      const userEvent: AgentEvent = {
-        type: "user_message",
-        content: text,
-        timestamp: Date.now(),
-      };
-      c.state.events.push(userEvent);
-      c.broadcast("agentEvent", userEvent);
+      if (!c.vars.session) {
+        throw new Error("Agent session not initialized - reconnection may have failed");
+      }
 
       // Send prompt to agent
       console.log(`Sending prompt to agent: ${text.substring(0, 50)}...`);
-      const result = await c.vars.agentSession.prompt(text);
+      const result = await c.vars.session.prompt([{ type: "text", text }]);
+
+      // Update status based on result
+      // StopReason can be: "end_turn", "max_tokens", "tool_use", etc.
+      // Handle any error-like stop reasons
+      const stopReason = result.stopReason;
+      if (stopReason && String(stopReason).toLowerCase().includes("error")) {
+        c.state.status = "error";
+        c.state.completedAt = Date.now();
+        c.broadcast("statusChanged", { status: "error" });
+      }
 
       return {
-        stopReason: result.stopReason,
+        stopReason: stopReason,
       };
     },
 
     /**
      * Get the full event trace
      */
-    getTrace: (c) => c.state.events,
+    getTrace: (c) => {
+      // Events are stored in state._sandboxAgentPersist.events by RivetSessionPersistDriver
+      // Events are keyed by session ID
+      const persistData = c.state._sandboxAgentPersist;
+      const allEvents = Object.values(persistData?.events || {}).flat();
+      return allEvents;
+    },
 
     /**
      * Poll for new events since a given index
      */
-    pollEvents: (c, sinceIndex: number) => ({
-      events: c.state.events.slice(sinceIndex),
-      nextIndex: c.state.events.length,
-    }),
+    pollEvents: (c, sinceIndex: number) => {
+      const persistData = c.state._sandboxAgentPersist;
+      const allEvents = Object.values(persistData?.events || {}).flat();
+      return {
+        events: allEvents.slice(sinceIndex),
+        nextIndex: allEvents.length,
+      };
+    },
 
     /**
      * Stop the session
@@ -252,9 +475,15 @@ export const session = actor({
       }
 
       // End agent session
-      if (c.vars.agentSession) {
-        await c.vars.agentSession.end();
-        c.vars.agentSession = null;
+      if (c.vars.session) {
+        // TODO: Call session.end() when available in SDK
+        c.vars.session = null;
+      }
+
+      // Dispose SDK
+      if (c.vars.sdk) {
+        await c.vars.sdk.dispose();
+        c.vars.sdk = null;
       }
 
       // Destroy sandbox

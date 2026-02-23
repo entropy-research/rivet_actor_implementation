@@ -17,15 +17,24 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { config } from "../../src/config.js";
 import type { ChildProcess } from "child_process";
 
-const BASE_URL = `http://localhost:${config.port}`;
+// Use REMOTE_URL env var for testing against deployed instance, otherwise use localhost
+const REMOTE_URL = process.env.REMOTE_URL;
+const BASE_URL = REMOTE_URL || `http://localhost:${config.port}`;
+const IS_REMOTE = !!REMOTE_URL;
 
-// Skip if API keys not configured
-const SKIP_E2E = !config.daytona.apiKey || !config.anthropic.apiKey;
+// Skip if API keys not configured (only needed for local tests)
+const SKIP_E2E = !IS_REMOTE && (!config.daytona.apiKey || !config.anthropic.apiKey);
 
 describe.skipIf(SKIP_E2E)("Full System E2E Tests", () => {
   let serverProcess: ChildProcess | null = null;
 
-  async function startServer(): Promise<ChildProcess> {
+  async function startServer(): Promise<ChildProcess | null> {
+    // Skip starting server if testing against remote
+    if (IS_REMOTE) {
+      console.log(`Testing against remote server: ${BASE_URL}`);
+      return null;
+    }
+
     const { spawn } = await import("child_process");
     
     const proc = spawn("npx", ["tsx", "src/server.ts"], {
@@ -66,7 +75,30 @@ describe.skipIf(SKIP_E2E)("Full System E2E Tests", () => {
   }
 
   beforeAll(async () => {
-    console.log("Starting server...");
+    if (IS_REMOTE) {
+      console.log(`Testing against remote: ${BASE_URL}`);
+      // Verify remote is reachable
+      const maxWait = 30000;
+      const pollInterval = 2000;
+      let elapsed = 0;
+
+      while (elapsed < maxWait) {
+        try {
+          const response = await fetch(`${BASE_URL}/health`);
+          if (response.ok) {
+            console.log("Remote server is ready");
+            return;
+          }
+        } catch (e) {
+          console.log(`Waiting for remote server... (${elapsed}ms)`);
+        }
+        await new Promise(resolve => setTimeout(resolve, pollInterval));
+        elapsed += pollInterval;
+      }
+      throw new Error("Remote server not reachable");
+    }
+
+    console.log("Starting local server...");
     console.log("DAYTONA_API_KEY:", config.daytona.apiKey ? "set" : "not set");
     console.log("ANTHROPIC_API_KEY:", config.anthropic.apiKey ? "set" : "not set");
     
