@@ -23,7 +23,7 @@ export interface AgentEvent {
 }
 
 // Session status
-export type SessionStatus = "pending" | "running" | "complete" | "error" | "timeout";
+export type SessionStatus = "pending" | "starting" | "running" | "complete" | "error" | "timeout";
 
 // Integration metadata for self-describing integrations
 export interface IntegrationMetadata {

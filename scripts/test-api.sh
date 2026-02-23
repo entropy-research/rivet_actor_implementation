@@ -49,20 +49,23 @@ echo "5. Starting session..."
 curl -s -X POST "$BASE_URL/sessions/$SESSION_ID/start" | jq
 echo ""
 
-# 6. Wait for session to be running
+# 6. Wait for session to be running (will go through "starting" -> "running")
 echo "6. Waiting for session to be running..."
 for i in {1..60}; do
   STATUS_RESPONSE=$(curl -s "$BASE_URL/sessions/$SESSION_ID")
   STATUS=$(echo "$STATUS_RESPONSE" | jq -r '.status')
+  ERROR=$(echo "$STATUS_RESPONSE" | jq -r '.error // empty')
   echo "  Attempt $i: status=$STATUS"
   
   if [ "$STATUS" = "running" ]; then
     echo "  Session is running!"
     break
   elif [ "$STATUS" = "error" ]; then
-    echo "  Session errored!"
+    echo "  Session errored: $ERROR"
     echo "$STATUS_RESPONSE" | jq
     exit 1
+  elif [ "$STATUS" = "starting" ]; then
+    echo "  Session is starting up..."
   fi
   
   sleep 5

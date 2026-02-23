@@ -67,6 +67,87 @@ interface SessionVars {
 }
 
 /**
+ * Helper to do the heavy start work in the background
+ * This includes: creating sandbox, setting up workspace, connecting to agent
+ */
+async function doStartWork(c: any): Promise<void> {
+  try {
+    // Create Daytona sandbox with sandbox-agent installed
+    console.log("Creating Daytona sandbox...");
+    const sandbox = await daytona.createSandbox({
+      agents: [c.state.agent],
+    });
+
+    c.vars.daytonaSandbox = sandbox;
+    c.state.sandboxId = sandbox.id;
+    c.state.sandboxAgentUrl = sandbox.sandboxAgentUrl;
+
+    // Set up workspace based on configuration
+    if (c.state.workspace) {
+      console.log(`Setting up workspace: ${c.state.workspace.type}`);
+      await setupWorkspace(sandbox, c.state.workspace);
+    }
+
+    // Wait for sandbox-agent to be healthy
+    console.log("Waiting for sandbox-agent to be healthy...");
+    await daytona.waitForHealth(sandbox.sandboxAgentUrl);
+
+    // Create persist driver for automatic event persistence
+    console.log("Creating RivetSessionPersistDriver...");
+    const persist = new RivetSessionPersistDriver(
+      { state: c.state as unknown as Record<string, unknown> }
+    );
+    c.vars.persist = persist;
+
+    // Connect to sandbox-agent server with persistence
+    console.log("Connecting to sandbox-agent with persistence...");
+    const sdk = await SandboxAgent.connect({
+      baseUrl: sandbox.sandboxAgentUrl,
+      persist,
+    });
+    c.vars.sdk = sdk;
+
+    // Create or resume agent session (persistence handles restoration)
+    console.log("Creating/resuming agent session...");
+    const session = await sdk.resumeOrCreateSession({
+      id: "default",
+      agent: c.state.agent,
+      sessionInit: {
+        cwd: c.state.workingDirectory,
+        mcpServers: [],
+      },
+    });
+    c.vars.session = session;
+
+    // Subscribe to events for real-time broadcasting
+    c.vars.eventUnsubscribe = session.onEvent((event: any) => {
+      // Events are automatically persisted by RivetSessionPersistDriver
+      // Just broadcast to connected clients
+      c.broadcast("agentEvent", {
+        type: event.payload?.type || "unknown",
+        content: event.payload?.content,
+        timestamp: Date.now(),
+        tool: event.payload?.tool,
+        toolInput: event.payload?.toolInput,
+        toolOutput: event.payload?.toolOutput,
+      });
+    });
+
+    // Update status to running
+    c.state.status = "running";
+    c.broadcast("statusChanged", { status: "running" });
+
+    console.log(`Session started successfully: sandbox=${sandbox.id}, session=${session.id}`);
+  } catch (error) {
+    console.error(`Failed to start session: ${error}`);
+    c.state.status = "error";
+    c.state.error = String(error);
+    c.state.completedAt = Date.now();
+    c.broadcast("statusChanged", { status: "error", error: String(error) });
+  }
+}
+
+/**
  * Helper to reconnect to sandbox and restore session after actor wake
  * This is called lazily when an action needs the session
  */
@@ -318,93 +399,28 @@ export const session = actor({
     },
 
     /**
-     * Start the session - creates sandbox, sets up workspace, and starts agent session
+     * Start the session - kicks off sandbox creation and agent startup in background
+     * Returns immediately with status "starting", client should poll for "running" status
      */
-    start: async (c) => {
+    start: (c) => {
       if (c.state.status !== "pending") {
         throw new Error(`Cannot start session in ${c.state.status} state`);
       }
 
-      c.state.status = "running";
+      // Update status to starting immediately
+      c.state.status = "starting";
       c.state.startedAt = Date.now();
-      c.broadcast("statusChanged", { status: "running" });
+      c.broadcast("statusChanged", { status: "starting" });
 
-      try {
-        // Create Daytona sandbox with sandbox-agent installed
-        const sandbox = await daytona.createSandbox({
-          agents: [c.state.agent],
-        });
+      // Kick off the heavy work in background (no await - non-blocking)
+      // doStartWork will update status to "running" on success or "error" on failure
+      doStartWork(c);
 
-        c.vars.daytonaSandbox = sandbox;
-        c.state.sandboxId = sandbox.id;
-        c.state.sandboxAgentUrl = sandbox.sandboxAgentUrl;
-
-        // Set up workspace based on configuration
-        if (c.state.workspace) {
-          console.log(`Setting up workspace: ${c.state.workspace.type}`);
-          await setupWorkspace(sandbox, c.state.workspace);
-        }
-
-        // Wait for sandbox-agent to be healthy
-        console.log("Waiting for sandbox-agent to be healthy...");
-        await daytona.waitForHealth(sandbox.sandboxAgentUrl);
-
-        // Create persist driver for automatic event persistence
-        console.log("Creating RivetSessionPersistDriver...");
-        const persist = new RivetSessionPersistDriver(
-          { state: c.state as unknown as Record<string, unknown> }
-        );
-        c.vars.persist = persist;
-
-        // Connect to sandbox-agent server with persistence
-        console.log("Connecting to sandbox-agent with persistence...");
-        const sdk = await SandboxAgent.connect({
-          baseUrl: sandbox.sandboxAgentUrl,
-          persist,
-        });
-        c.vars.sdk = sdk;
-
-        // Create or resume agent session (persistence handles restoration)
-        console.log("Creating/resuming agent session...");
-        const session = await sdk.resumeOrCreateSession({
-          id: "default",
-          agent: c.state.agent,
-          sessionInit: {
-            cwd: c.state.workingDirectory,
-            mcpServers: [],
-          },
-        });
-        c.vars.session = session;
-
-        // Subscribe to events for real-time broadcasting
-        c.vars.eventUnsubscribe = session.onEvent((event) => {
-          // Events are automatically persisted by RivetSessionPersistDriver
-          // Just broadcast to connected clients
-          c.broadcast("agentEvent", {
-            type: (event as any).payload?.type || "unknown",
-            content: (event as any).payload?.content,
-            timestamp: Date.now(),
-            tool: (event as any).payload?.tool,
-            toolInput: (event as any).payload?.toolInput,
-            toolOutput: (event as any).payload?.toolOutput,
-          });
-        });
-
-        console.log(`Session started successfully: sandbox=${sandbox.id}, session=${session.id}`);
-
-        return {
-          sandboxId: sandbox.id,
-          agentSessionId: session.id,
-          status: "running",
-          workingDirectory: c.state.workingDirectory,
-        };
-      } catch (error) {
-        c.state.status = "error";
-        c.state.error = String(error);
-        c.state.completedAt = Date.now();
-        c.broadcast("statusChanged", { status: "error", error: String(error) });
-        throw error;
-      }
+      // Return immediately
+      return {
+        status: "starting",
+        message: "Session startup initiated. Poll status for updates.",
+      };
     },
 
     /**
